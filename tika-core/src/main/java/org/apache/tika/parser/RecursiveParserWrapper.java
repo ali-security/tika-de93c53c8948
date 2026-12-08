@@ -101,10 +101,13 @@ public class RecursiveParserWrapper extends ParserDecorator {
 
     private final boolean catchEmbeddedExceptions;
 
+    private static final int MAX_DEPTH = 100;
+
     //used in naming embedded resources that don't have a name.
     private int unknownCount = 0;   
     private int maxEmbeddedResources = -1;
     private boolean hitMaxEmbeddedResources = false;
+    private int embeddedDepth = 0;
 
     /**
      * Initialize the wrapper with {@link #catchEmbeddedExceptions} set
@@ -213,13 +216,14 @@ public class RecursiveParserWrapper extends ParserDecorator {
     
 
     /**
-     * This clears the metadata list and resets {@link #unknownCount} and
-     * {@link #hitMaxEmbeddedResources}
+     * This clears the metadata list and resets {@link #unknownCount},
+     * {@link #hitMaxEmbeddedResources} and {@link #embeddedDepth}
      */
     public void reset() {
         metadatas.clear();
         unknownCount = 0;
         hitMaxEmbeddedResources = false;
+        embeddedDepth = 0;
     }
     
     /**
@@ -311,6 +315,19 @@ public class RecursiveParserWrapper extends ParserDecorator {
                 hitMaxEmbeddedResources = true;
                 return;
             }
+            //Track the nesting depth of the embedded documents,
+            //see the max depth check in parseEmbedded
+            embeddedDepth++;
+            try {
+                parseEmbedded(stream, metadata, context);
+            } finally {
+                embeddedDepth--;
+            }
+        }
+
+        private void parseEmbedded(InputStream stream,
+                Metadata metadata, ParseContext context) throws IOException,
+                SAXException, TikaException {
             // Work out what this thing is
             String objectName = getResourceName(metadata);
             String objectLocation = this.location + objectName;
@@ -331,6 +348,11 @@ public class RecursiveParserWrapper extends ParserDecorator {
             ContentHandler preContextHandler = secureContentHandler.handler;
             secureContentHandler.updateContentHandler(localHandler);
             try {
+                //Limit the nesting depth of the embedded documents,
+                //e.g. a zip or gzip quine contains itself over and over again
+                if (embeddedDepth >= MAX_DEPTH) {
+                    throw new SAXException("Max embedded depth reached: " + embeddedDepth);
+                }
                 super.parse(stream, secureContentHandler, metadata, context);
             } catch (SAXException e) {
                 boolean wlr = isWriteLimitReached(e);
