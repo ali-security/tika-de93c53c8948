@@ -39,6 +39,7 @@ import javax.xml.transform.TransformerConfigurationException;
 import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.TransformerFactoryConfigurationError;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringReader;
 import java.util.logging.Level;
@@ -58,12 +59,13 @@ public class XMLReaderUtils {
         }
     };
 
+    //BE CAREFUL with the return type. Some parsers will silently ignore an unexpected return type: CVE-2025-54988
     private static final XMLResolver IGNORING_STAX_ENTITY_RESOLVER =
             new XMLResolver() {
                 @Override
                 public Object resolveEntity(String publicID, String systemID, String baseURI, String namespace) throws
                         XMLStreamException {
-                    return "";
+                    return new ByteArrayInputStream(new byte[0]);
                 }
             };
 
@@ -208,8 +210,14 @@ public class XMLReaderUtils {
         XMLInputFactory factory = XMLInputFactory.newFactory();
 
         tryToSetStaxProperty(factory, XMLInputFactory.IS_NAMESPACE_AWARE, true);
-        tryToSetStaxProperty(factory, XMLInputFactory.IS_VALIDATING, false);
 
+        //try to configure secure processing
+        tryToSetStaxProperty(factory, XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        tryToSetStaxProperty(factory, XMLInputFactory.IS_VALIDATING, false);
+        tryToSetStaxProperty(factory, XMLInputFactory.SUPPORT_DTD, false);
+        tryToSetStaxProperty(factory, XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+
+        //defense in depth
         factory.setXMLResolver(IGNORING_STAX_ENTITY_RESOLVER);
         return factory;
     }
@@ -229,6 +237,14 @@ public class XMLReaderUtils {
             factory.setProperty(key, value);
         } catch (IllegalArgumentException e) {
             //swallow
+        }
+    }
+
+    private static void tryToSetStaxProperty(XMLInputFactory factory, String key, String value) {
+        try {
+            factory.setProperty(key, value);
+        } catch (IllegalArgumentException e) {
+            LOG.log(Level.WARNING, "StAX Feature unsupported: " + key, e);
         }
     }
 
