@@ -36,6 +36,8 @@ import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.SAXParser;
 import javax.xml.stream.XMLEventReader;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
@@ -47,6 +49,10 @@ import org.apache.tika.sax.OfflineContentHandler;
 import org.apache.tika.sax.ToTextContentHandler;
 import org.junit.AfterClass;
 import org.junit.Test;
+import org.w3c.dom.Document;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.XMLReader;
 
 /**
  * Class to test that XMLReaderUtils defends against xxe.
@@ -74,6 +80,8 @@ public class XMLReaderUtilsTest {
             EXTERNAL_ENTITY, EXTERNAL_LOCAL_DTD };
 
     private static final String SECRET = "TIKA-XXE-SECRET-CONTENT";
+
+    private static final int DEFAULT_MAX_ENTITY_EXPANSIONS = 20;
 
     @AfterClass
     public static void tearDown() {
@@ -223,6 +231,128 @@ public class XMLReaderUtilsTest {
             acceptor.join(5000);
         }
         assertFalse("StAX parser connected to " + url, connected.get());
+    }
+
+    //CVE-2018-11761: XMLReaderUtils must cap entity expansions itself rather than rely on the
+    //parser's own, far higher default (64000 in the JDK) or on no limit at all.
+    @Test(timeout = 30000)
+    public void testSAXEntityExpansionLimit() throws Exception {
+        //3 levels = 111 expansions (within the JDK default), 10 levels = classic billion laughs
+        for (int levels : new int[]{3, 10}) {
+            String xml = entityExpansionXML(levels);
+            assertSAXRejects(XMLReaderUtils.getSAXParser(), xml);
+            assertSAXRejects(new ParseContext().getSAXParser(), xml);
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testXMLReaderEntityExpansionLimit() throws Exception {
+        for (int levels : new int[]{3, 10}) {
+            String xml = entityExpansionXML(levels);
+            assertXMLReaderRejects(XMLReaderUtils.getXMLReader(), xml);
+            assertXMLReaderRejects(new ParseContext().getXMLReader(), xml);
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testDOMEntityExpansionLimit() throws Exception {
+        for (int levels : new int[]{3, 10}) {
+            String xml = entityExpansionXML(levels);
+            assertDOMRejects(XMLReaderUtils.getDocumentBuilder(), xml);
+            assertDOMRejects(new ParseContext().getDocumentBuilder(), xml);
+        }
+    }
+
+    @Test(timeout = 30000)
+    public void testStaxEntityExpansionLimit() throws Exception {
+        String xml = entityExpansionXML(10);
+        String text = readAll(XMLReaderUtils.getXMLInputFactory(), xml);
+        assertTrue("StAX parser expanded entities: " + text.length() + " chars", text.length() < 1000);
+        text = readAll(new ParseContext().getXMLInputFactory(), xml);
+        assertTrue("StAX parser expanded entities: " + text.length() + " chars", text.length() < 1000);
+    }
+
+    @Test
+    public void testEntityExpansionBelowLimit() throws Exception {
+        //1 + 10 expansions stays within the default limit and must still be parsed
+        String xml = entityExpansionXML(2);
+        StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 10; i++) {
+            expected.append("lol");
+        }
+
+        ToTextContentHandler handler = new ToTextContentHandler();
+        XMLReaderUtils.getSAXParser().parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)),
+                new OfflineContentHandler(handler));
+        assertEquals(expected.toString(), handler.toString());
+
+        Document doc = XMLReaderUtils.getDocumentBuilder().parse(
+                new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("kaboom", doc.getDocumentElement().getNodeName());
+    }
+
+    @Test(timeout = 30000)
+    public void testSetMaxEntityExpansions() throws Exception {
+        String xml = entityExpansionXML(3);
+        XMLReaderUtils.setMaxEntityExpansions(1000);
+        try {
+            ToTextContentHandler handler = new ToTextContentHandler();
+            XMLReaderUtils.getSAXParser().parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)),
+                    new OfflineContentHandler(handler));
+            assertEquals(300, handler.toString().length());
+            XMLReaderUtils.getDocumentBuilder().parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+        } finally {
+            XMLReaderUtils.setMaxEntityExpansions(DEFAULT_MAX_ENTITY_EXPANSIONS);
+        }
+        assertSAXRejects(XMLReaderUtils.getSAXParser(), xml);
+        assertDOMRejects(XMLReaderUtils.getDocumentBuilder(), xml);
+    }
+
+    /**
+     * Builds a document whose single entity reference triggers 1 + 10 + ... + 10^(levels-1)
+     * entity expansions ("billion laughs" for large values of levels).
+     */
+    private static String entityExpansionXML(int levels) {
+        StringBuilder sb = new StringBuilder("<?xml version=\"1.0\"?><!DOCTYPE kaboom [");
+        sb.append("<!ENTITY e0 \"lol\">");
+        for (int i = 1; i < levels; i++) {
+            sb.append("<!ENTITY e").append(i).append(" \"");
+            for (int j = 0; j < 10; j++) {
+                sb.append("&e").append(i - 1).append(';');
+            }
+            sb.append("\">");
+        }
+        sb.append("]><kaboom>&e").append(levels - 1).append(";</kaboom>");
+        return sb.toString();
+    }
+
+    private static void assertSAXRejects(SAXParser parser, String xml) throws Exception {
+        try {
+            parser.parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)),
+                    new OfflineContentHandler(new ToTextContentHandler()));
+            fail("SAX parser did not limit entity expansion");
+        } catch (SAXException e) {
+            //expected
+        }
+    }
+
+    private static void assertXMLReaderRejects(XMLReader reader, String xml) throws Exception {
+        reader.setContentHandler(new OfflineContentHandler(new ToTextContentHandler()));
+        try {
+            reader.parse(new InputSource(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8))));
+            fail("XMLReader did not limit entity expansion");
+        } catch (SAXException e) {
+            //expected
+        }
+    }
+
+    private static void assertDOMRejects(DocumentBuilder builder, String xml) throws Exception {
+        try {
+            builder.parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+            fail("DOM parser did not limit entity expansion");
+        } catch (SAXException e) {
+            //expected
+        }
     }
 
     private static File createTempFile(String prefix, String suffix, String content) throws IOException {
