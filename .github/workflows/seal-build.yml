@@ -1,0 +1,96 @@
+# Sealed-libraries build of tika-core. Upstream Tika 1.18 ships no GitHub
+# Actions CI, so this workflow mirrors the README's `mvn clean install` scoped
+# to tika-core and its reactor parent, on the JDK the release was built with
+# (Build-Jdk 1.8.0_161 in the published manifest, compiler target 1.7).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.8.8
+      MAVEN_OPTS: -Xmx2g
+      # Non-test gates (release-audit, API diff, dependency convergence, docs) are
+      # not tests; switched off here rather than in the project poms.
+      GATES: >-
+        -Drat.skip=true -Dclirr.skip=true -Denforcer.skip=true
+        -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: maven-dist-${{ runner.os }}-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain
+        run: |
+          java -version
+          mvn -version
+
+      - name: Build and test tika-core
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            # scoped run: unit tests matching the filter, stop before failsafe ITs
+            mvn -B -V -pl tika-core -am clean package $GATES \
+              -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false
+          else
+            mvn -B -V -pl tika-core -am clean verify $GATES
+          fi
+
+      - name: Test report (summary and skipped tests)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          skipped = []
+          for d in ("surefire-reports", "failsafe-reports"):
+              for f in sorted(glob.glob("tika-core/target/%s/TEST-*.xml" % d)):
+                  r = ET.parse(f).getroot()
+                  for k in tot:
+                      tot[k] += int(r.get(k, 0) or 0)
+                  for tc in r.iter("testcase"):
+                      s = tc.find("skipped")
+                      if s is not None:
+                          reason = s.get("message") or "@Ignore (no message)"
+                          skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), reason))
+          passed = tot["tests"] - tot["failures"] - tot["errors"] - tot["skipped"]
+          print("tika-core test totals: run=%(tests)d failures=%(failures)d errors=%(errors)d skipped=%(skipped)d" % tot
+                + " passed=%d" % passed)
+          for s in skipped:
+              print("SKIPPED " + s)
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tika-core-jars
+          path: |
+            tika-core/target/tika-core-*.jar
+          if-no-files-found: error
